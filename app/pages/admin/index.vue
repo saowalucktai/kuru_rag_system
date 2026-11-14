@@ -43,7 +43,7 @@ const LOG_COLLECTION_KEYS = [
   'payload', 'rows', 'list', 'response', 'body', 'results'
 ]
 const LOG_ITEM_KEYS = [
-  'id', '_id', 'uuid', 'action', 'type', 'event', 'name', 'operation', 'kind',
+  'id', '_id', 'uuid', 'action', 'rawAction', 'type', 'typeLabel', 'event', 'name', 'operation', 'kind',
   'category', 'details', 'message', 'description', 'summary', 'text', 'content',
   'prompt', 'filename', 'filenames', 'size', 'sizes', 'createdAt', 'created_at',
   'timestamp', 'time', 'date', 'status', 'level', 'state', 'result', 'outcome'
@@ -119,28 +119,61 @@ const extractLogRecords = (value: unknown): LogRecord[] => {
 }
 
 const buildActivityLog = (item: LogRecord): ActivityLog => {
-  const rawType = toStringValue(item.type ?? item.event ?? item.name ?? item.operation ?? item.kind ?? item.category)
-  const rawAction = toStringValue(item.action)
-  const lowerAction = `${rawType} ${rawAction}`.toLowerCase()
+  // API responses may contain original n8n records or already-normalized ActivityLog records.
+  const rawType = toStringValue(
+    item.type ?? item.typeLabel ?? item.event ?? item.name ?? item.operation ?? item.kind ?? item.category
+  ).trim()
+  const originalAction = toStringValue(item.action)
+  const typeKey = rawType.toLowerCase().replace(/[\s-]+/g, '_')
+  const actionKey = originalAction.trim().toLowerCase().replace(/[\s-]+/g, '_')
+  const meta = isRecord(item.meta) ? item.meta : null
+
+  // Classify using the event *type*, not the body of the prompt.
+  // A prompt can itself contain words like "upload", "file", and "doc".
+  let action: ActivityLog['action'] = 'unknown'
+  if (
+    typeKey === 'update_prompt' || typeKey === 'prompt_update' ||
+    actionKey === 'prompt_update' || actionKey === 'update_prompt' ||
+    typeKey.includes('prompt')
+  ) {
+    action = 'prompt_update'
+  } else if (
+    typeKey === 'upload_file' || typeKey === 'file_upload' ||
+    actionKey === 'upload' || actionKey === 'upload_file' || actionKey === 'file_upload' ||
+    typeKey.includes('upload') || typeKey === 'file' || typeKey === 'document'
+  ) {
+    action = 'upload'
+  }
+
+  const rawFilename = toStringValue(
+    item.filename ?? item.filenames ?? item.file ?? item.files ?? item.document ?? item.documents ?? meta?.filenames
+  )
+  const rawSize = toStringValue(
+    item.size ?? item.sizes ?? item.fileSize ?? item.fileSizes ?? meta?.sizes ?? meta?.size
+  )
+  const filenames = rawFilename.split(',').map((v) => v.trim()).filter((v) => !isNullLike(v))
+  const sizes = rawSize.split(',').map((v) => v.trim()).filter((v) => !isNullLike(v))
+  const count = filenames.length || (Array.isArray(meta?.filenames) ? meta.filenames.length : 0)
+
+  // Fallback for untyped legacy uploads that still have a filename.
+  if (action === 'unknown' && filenames.length > 0) action = 'upload'
+
   const detailsSource = toStringValue(
-    item.details ?? item.message ?? item.description ?? item.summary ?? item.text ?? item.content ?? item.prompt
+    item.details ?? item.message ?? item.description ?? item.summary ?? item.text ?? item.content
   )
 
-  const action: ActivityLog['action'] = lowerAction.includes('upload') || lowerAction.includes('file') || lowerAction.includes('doc')
-    ? 'upload'
-    : (lowerAction.includes('prompt') || lowerAction.includes('update') || lowerAction.includes('system'))
-      ? 'prompt_update'
-      : 'unknown'
-
-  const rawFilename = toStringValue(item.filename ?? item.filenames ?? item.file ?? item.files ?? item.document ?? item.documents)
-  const rawSize = toStringValue(item.size ?? item.sizes ?? item.fileSize ?? item.fileSizes)
-
-  const filenames = rawFilename.split(',').map((v) => v.trim()).filter((v) => v && v !== 'null')
-  const sizes = rawSize.split(',').map((v) => v.trim()).filter((v) => v && v !== 'null')
-  const count = filenames.length || (Array.isArray(item.filenames) ? item.filenames.length : 0) || 0
+  // In raw n8n logs the prompt is stored in "action".
+  // In normalized API responses "action" is instead "prompt_update",
+  // and the full text is in "rawAction", "prompt", or "details".
+  const promptText = [
+    item.rawAction, item.prompt, item.details, item.message,
+    item.description, item.summary, item.text, item.content,
+    originalAction
+  ]
+    .map(toStringValue)
+    .find((v) => !isNullLike(v) && !['prompt_update', 'update_prompt'].includes(v.trim().toLowerCase())) || ''
 
   let details = detailsSource
-
   if (action === 'upload') {
     if (filenames.length > 1) {
       details = `ไฟล์ (${filenames.length} รายการ): ${filenames.join(', ')}`
@@ -150,30 +183,29 @@ const buildActivityLog = (item: LogRecord): ActivityLog => {
       details = detailsSource || 'อัปโหลดไฟล์'
     }
   } else if (action === 'prompt_update') {
-    details = !isNullLike(rawAction) ? rawAction : (detailsSource || 'อัปเดต System Prompt')
+    details = promptText || 'อัปเดต System Prompt'
   } else {
-    details = detailsSource || rawAction || toStringValue(item.details) || 'ไม่ระบุรายละเอียด'
+    details = detailsSource || (!isNullLike(originalAction) ? originalAction : '') || 'ไม่ระบุรายละเอียด'
   }
 
   const timestampSource = item.createdAt ?? item.created_at ?? item.timestamp ?? item.time ?? item.date ?? item.created ?? item.updatedAt
   const parsedTimestamp = toTimestamp(timestampSource)
+  const statusSource = item.status ?? item.level ?? item.state ?? item.result ?? item.outcome
 
   return {
     id: toStringValue(item.id ?? item._id ?? item.uuid ?? crypto.randomUUID()),
     action,
-    typeLabel: !isNullLike(rawType)
-      ? rawType
-      : action === 'upload' ? 'Upload File' : action === 'prompt_update' ? 'Update Prompt' : 'Unknown',
+    typeLabel: rawType || (action === 'upload' ? 'Upload File' : action === 'prompt_update' ? 'Update Prompt' : 'Unknown'),
     details,
-    rawAction: isNullLike(rawAction) ? '' : rawAction,
+    rawAction: action === 'prompt_update' ? promptText : (isNullLike(originalAction) ? '' : originalAction),
     timestamp: parsedTimestamp ?? 0,
-    status: normalizeStatus(item.status ?? item.level ?? item.state ?? item.result ?? item.outcome),
+    status: statusSource == null && action === 'prompt_update' ? 'info' : normalizeStatus(statusSource),
     meta: {
       size: count === 1 ? sizes[0] : rawSize,
       count,
       filenames,
       sizes,
-      ...((isRecord(item.meta) ? item.meta : {}) as object)
+      ...((meta || {}) as object)
     }
   }
 }
@@ -394,7 +426,7 @@ const checkAdminApiReadiness = async () => {
 const fetchLogs = async () => {
   isFetchingLogs.value = true
   try {
-    const response = await fetch('/api/logs')
+    const response = await fetch('/api/logs', { cache: 'no-store' })
     if (response.ok) {
       const data = await response.json()
       const logsArray = extractLogRecords(data)
